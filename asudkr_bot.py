@@ -194,12 +194,26 @@ def api_get_captcha(sess):
         return r.content  # вдруг вернулись сырые байты картинки
 
 
+def is_captcha_error(text):
+    # Сайт на неверную капчу отвечает: "Не верный ответ на выражение"
+    t = (text or "").lower()
+    return "выражени" in t or "капч" in t or "captcha" in t
+
+
 def api_login(sess, captcha_text):
+    # Код на картинке — строчные латинские буквы и цифры, а телефон часто сам
+    # ставит первую букву заглавной, поэтому приводим к нижнему регистру.
+    captcha_text = re.sub(r"\s+", "", captcha_text).lower()
     body = {"username": ASUDKR_USER, "password": ASUDKR_PASSWORD, "captchaText": captcha_text}
     r = sess.post(BASE + "/api/sso/auth/OUT", json=body, timeout=30)
     try:
         j = r.json()
     except Exception:
+        # Ошибки входа сервер присылает простым текстом (не JSON) с кодом 400
+        text = (r.text or "").strip()
+        log("[login] код %s: %s" % (r.status_code, text[:300]))
+        if text and len(text) <= 300 and "<" not in text:
+            return None, "Не удалось войти: %s" % text
         return None, "Сервер вернул неожиданный ответ при входе (код %s)." % r.status_code
     if isinstance(j, dict) and j.get("token"):
         return j, None
@@ -393,6 +407,7 @@ def _fmt_period(period):
 
 
 def start_login(chat_id, period):
+    STATE.pop(chat_id, None)
     sess = requests.Session()
     try:
         img = api_get_captcha(sess)
@@ -433,7 +448,14 @@ def on_text(m):
 
     # ожидаем код капчи
     if st and st.get("step") == "captcha":
+        new_period = parse_user_period(text)
+        if new_period:   # вместо кода прислали новую дату — начинаем заново
+            return start_login(chat_id, new_period)
         identity, err = api_login(st["session"], text)
+        if err and is_captcha_error(err):
+            bot.reply_to(m, "Код с картинки не подошёл. Отправляю новую картинку — "
+                            "введите код с неё.")
+            return start_login(chat_id, st["period"])
         if err:
             bot.reply_to(m, err + "\nПопробуйте снова — пришлите дату ещё раз.")
             STATE.pop(chat_id, None); return
